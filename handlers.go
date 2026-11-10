@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -648,7 +649,7 @@ func (h *OAuth2Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 		// Exchange code for tokens
 		token, err = oauth2Cfg.Exchange(ctx, code)
 		if err != nil {
-			h.logger.Error("OAuth2: Token exchange failed: %v", err)
+			h.logTokenEndpointError("Token exchange failed", err)
 			http.Error(w, "Token exchange failed", http.StatusInternalServerError)
 			return
 		}
@@ -669,7 +670,7 @@ func (h *OAuth2Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 
 		token, err = src.Token()
 		if err != nil {
-			h.logger.Error("OAuth2: Refresh token exchange failed: %v", err)
+			h.logTokenEndpointError("Refresh token exchange failed", err)
 			http.Error(w, "Token refresh failed", http.StatusBadGateway)
 			return
 		}
@@ -681,27 +682,13 @@ func (h *OAuth2Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 
 	h.logger.Info("OAuth2: Token exchange successful")
 
-	// Build response
-	response := map[string]interface{}{
-		"access_token": token.AccessToken,
-		"token_type":   token.TokenType,
-		"expires_in":   int(time.Until(token.Expiry).Seconds()),
+	// On refresh, some IdPs (including JumpCloud) omit refresh_token when it is
+	// unchanged. Echo the request RT so clients do not discard a still-valid token.
+	fallbackRefresh := ""
+	if grantType == "refresh_token" {
+		fallbackRefresh = refreshToken
 	}
-
-	// Add optional fields
-	if token.RefreshToken != "" {
-		response["refresh_token"] = token.RefreshToken
-	}
-
-	// Add ID token if present
-	if idToken, ok := token.Extra("id_token").(string); ok {
-		response["id_token"] = idToken
-	}
-
-	// Add scope if present
-	if scope, ok := token.Extra("scope").(string); ok {
-		response["scope"] = scope
-	}
+	response := buildTokenResponse(token, fallbackRefresh)
 
 	// Send response
 	h.addSecurityHeaders(w)
@@ -710,6 +697,57 @@ func (h *OAuth2Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		h.logger.Error("OAuth2: Failed to encode token response: %v", err)
 	}
+}
+
+// buildTokenResponse maps an oauth2.Token into the OAuth token endpoint JSON body.
+// fallbackRefreshToken is used when the IdP omits refresh_token (common on refresh).
+// expires_in is omitted when Expiry is unset so clients never see a negative value.
+func buildTokenResponse(token *oauth2.Token, fallbackRefreshToken string) map[string]interface{} {
+	response := map[string]interface{}{
+		"access_token": token.AccessToken,
+		"token_type":   token.TokenType,
+	}
+	if token.TokenType == "" {
+		response["token_type"] = "Bearer"
+	}
+
+	if !token.Expiry.IsZero() {
+		expiresIn := int(time.Until(token.Expiry).Seconds())
+		if expiresIn > 0 {
+			response["expires_in"] = expiresIn
+		}
+	}
+
+	refresh := token.RefreshToken
+	if refresh == "" {
+		refresh = fallbackRefreshToken
+	}
+	if refresh != "" {
+		response["refresh_token"] = refresh
+	}
+
+	if idToken, ok := token.Extra("id_token").(string); ok && idToken != "" {
+		response["id_token"] = idToken
+	}
+	if scope, ok := token.Extra("scope").(string); ok && scope != "" {
+		response["scope"] = scope
+	}
+	return response
+}
+
+// logTokenEndpointError logs IdP token errors with a truncated response body when available.
+func (h *OAuth2Handler) logTokenEndpointError(action string, err error) {
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		status := 0
+		if retrieveErr.Response != nil {
+			status = retrieveErr.Response.StatusCode
+		}
+		h.logger.Error("OAuth2: %s: %v (idp_status=%d body=%s)",
+			action, err, status, truncateString(string(retrieveErr.Body), 512))
+		return
+	}
+	h.logger.Error("OAuth2: %s: %v", action, err)
 }
 
 // showSuccessPage displays a success page after OAuth completion
